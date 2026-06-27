@@ -1,0 +1,15 @@
+[Unit]
+Description=khlassistent Telegram bot
+After=network.target
+
+[Service]
+Type=simple
+User=halid
+WorkingDirectory=/home/halid/telegram/khl-assistent
+EnvironmentFile=/home/halid/telegram/khl-assistent/.env
+ExecStart=/home/halid/telegram/khl-assistent/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
