@@ -53,9 +53,10 @@ async def get_connection(bot, connection_id: str) -> BusinessConnection | None:
         try:
             conn = await bot.get_business_connection(connection_id)
             _connections[connection_id] = conn
+            can_reply = conn.rights.can_reply if conn.rights else None
             logger.info(
                 f"BusinessConnection {connection_id}: "
-                f"can_reply={conn.can_reply}, is_enabled={conn.is_enabled}"
+                f"can_reply={can_reply}, is_enabled={conn.is_enabled}"
             )
         except Exception as e:
             logger.error(f"get_business_connection failed: {e}")
@@ -85,7 +86,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     conn = await get_connection(context.bot, business_connection_id)
-    if conn is not None and not conn.can_reply:
+    if conn and conn.rights and not conn.rights.can_reply:
         logger.warning(
             "can_reply=False — включи разрешение на ответы в "
             "Telegram → Настройки → Бизнес → Боты → [бот] → Разрешить отвечать"
