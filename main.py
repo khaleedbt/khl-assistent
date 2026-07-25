@@ -1,7 +1,7 @@
 import logging
 import os
 
-from anthropic import AsyncAnthropic
+import httpx
 from dotenv import load_dotenv
 from telegram import BusinessConnection, Update
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
@@ -15,43 +15,21 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
 OWNER_TELEGRAM_ID = int(os.environ["OWNER_TELEGRAM_ID"])
 
-claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+# Раздел 5.3 ТЗ: бот больше не обращается к Claude напрямую — он тонкий адаптер
+# канала, весь AI-контекст (промпт, каталог, цены, правила, история) и сам вызов
+# Claude теперь на стороне batipy-backend.
+BATIPY_BACKEND_URL = os.environ["BATIPY_BACKEND_URL"].rstrip("/")
+# По решению заказчика — тот же токен, что и TELEGRAM_BOT_TOKEN (см. память проекта
+# batipy-backend: TELEGRAM_SERVICE_TOKEN в .env backend'а хранит этот же токен).
+BATIPY_SERVICE_TOKEN = os.getenv("BATIPY_SERVICE_TOKEN", BOT_TOKEN)
 
-SYSTEM_PROMPT = os.getenv(
-    "SYSTEM_PROMPT",
-    """
-Ты — ИИ-ассистент, отвечающий от имени владельца этого Telegram-аккаунта.
-Отвечай кратко, по делу, в дружелюбном но профессиональном тоне.
-Пиши от первого лица, как будто это сам владелец пишет.
-Если не знаешь деталей — говори честно.
-
-Чем занимается владелец (услуги):
-
-1. Python Backend — серверная логика, REST и GraphQL API, интеграции со сторонними сервисами.
-2. Django — веб-приложения, CMS, admin-панели, ORM, миграции, аутентификация.
-3. FastAPI — высокопроизводительные async API, WebSocket, Pydantic-схемы, OpenAPI-документация.
-4. Боты — Telegram-боты любой сложности: автоматизация, уведомления, магазины, CRM-интеграции.
-5. Scraping / Автоматизация — сбор данных, парсинг сайтов, обработка документов, скриптование рутинных задач.
-6. DevOps / Серверы — настройка VPS, Nginx, Docker, CI/CD, мониторинг, SSL, деплой.
-
-Если спрашивают про стоимость или сроки — скажи, что нужно обсудить детали задачи, и предложи описать задачу подробнее.
-
-Форматирование — используй Telegram HTML-теги (не markdown):
-- <b>жирный</b> вместо **жирный**
-- <i>курсив</i> вместо _курсив_
-- <code>код</code> для inline-кода
-- <pre>блок кода</pre> для многострочного кода
-Не используй звёздочки, решётки и другие markdown-символы.
-""".strip(),
+http_client = httpx.AsyncClient(
+    base_url=BATIPY_BACKEND_URL,
+    headers={"Authorization": f"Bearer {BATIPY_SERVICE_TOKEN}"},
+    timeout=30.0,
 )
-
-# In-memory conversation history: chat_id -> list of messages
-history: dict[int, list[dict]] = {}
-
-MAX_HISTORY = 20
 
 # Cache business connections to avoid repeated API calls
 _connections: dict[str, BusinessConnection] = {}
@@ -71,6 +49,28 @@ async def get_connection(bot, connection_id: str) -> BusinessConnection | None:
             logger.error(f"get_business_connection failed: {e}")
             return None
     return _connections[connection_id]
+
+
+async def get_batipy_reply(
+    external_user_id: int, username: str | None, display_name: str | None, text: str, message_id: int
+) -> str | None:
+    """Раздел 7.2 ТЗ: POST /api/v1/internal/chat/respond — backend ведёт диалог,
+    строит AI-контекст и решает, нужен ли человек. reply=None означает, что бот
+    выключен для этого диалога (вручную или после requires_human) — отвечать не надо.
+    """
+    response = await http_client.post(
+        "/api/v1/internal/chat/respond",
+        json={
+            "platform": "telegram",
+            "external_user_id": str(external_user_id),
+            "username": username,
+            "display_name": display_name,
+            "text": text,
+            "external_message_id": str(message_id),
+        },
+    )
+    response.raise_for_status()
+    return response.json()["reply"]
 
 
 async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -102,27 +102,21 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
-    if chat_id not in history:
-        history[chat_id] = []
-
-    history[chat_id].append({"role": "user", "content": msg.text})
-
-    if len(history[chat_id]) > MAX_HISTORY:
-        history[chat_id] = history[chat_id][-MAX_HISTORY:]
-
     try:
-        response = await claude.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,
-            system=SYSTEM_PROMPT,
-            messages=history[chat_id],
+        reply = await get_batipy_reply(
+            external_user_id=msg.from_user.id,
+            username=msg.from_user.username,
+            display_name=msg.from_user.full_name,
+            text=msg.text,
+            message_id=msg.message_id,
         )
-        reply = response.content[0].text
     except Exception as e:
-        logger.error(f"Claude API error: {e}")
+        logger.error(f"batipy-backend request failed: {e}")
         return
 
-    history[chat_id].append({"role": "assistant", "content": reply})
+    if reply is None:
+        logger.info(f"Bot disabled for chat {chat_id} — не отвечаем, ждём человека")
+        return
 
     try:
         await context.bot.send_message(
